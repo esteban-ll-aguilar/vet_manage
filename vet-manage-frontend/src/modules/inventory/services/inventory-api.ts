@@ -1,16 +1,65 @@
 import { getJson, patchJson, postJson } from '../../../infrastructure/api/http-client';
-import type { CatalogItem, Product, ProductDraft } from '../types';
+import type { ReturnableSaleItem, SaleReturnDraft, SaleReturnResult } from '../types';
+import type { BatchDetail, BatchEntryDraft, BatchEntryResult, BatchInventoryMovement, BatchStockAdjustmentDraft, BatchStockAdjustmentResult, BatchWriteOffDraft, BatchWriteOffResult, CatalogItem, ClinicalUseDraft, ClinicalUseResult, Consultation, ExpirationAlert, InventoryCategory, InventoryMovementsPage, Product, ProductDetail, ProductDraft, ProductSearchFilters, Promotion, PromotionDraft, Sale, SaleDraft } from '../types';
 
 export const inventoryApi = {
-  listProducts(search = '') {
-    const query = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
-    return getJson<Product[]>(`/inventory/products${query}`);
+  registerBatchWriteOff(draft: BatchWriteOffDraft) {
+    return postJson<BatchWriteOffResult, BatchWriteOffDraft>('/inventory/write-offs', draft);
+  },
+  // HU-07: productos utilizados durante una consulta.
+  listConsultations() {
+    return getJson<Consultation[]>('/inventory/clinical-uses/consultations');
+  },
+  registerClinicalUse(draft: ClinicalUseDraft) {
+    return postJson<ClinicalUseResult, ClinicalUseDraft>('/inventory/clinical-uses', draft);
+  },
+  listMovements(page = 1, batchId?: string) {
+    const query = new URLSearchParams({ page: String(page), pageSize: '20' });
+    if (batchId) query.set('batchId', batchId);
+    return getJson<InventoryMovementsPage>(`/inventory/movements?${query.toString()}`);
+  },
+  listProducts(search = '', filters: ProductSearchFilters = {}) {
+    const query = new URLSearchParams();
+    const normalizedSearch = search.trim();
+    if (normalizedSearch) query.set('search', normalizedSearch);
+    if (filters.categoryId) query.set('categoryId', filters.categoryId);
+    if (filters.brandId) query.set('brandId', filters.brandId);
+    if (filters.batchCode?.trim()) query.set('batchCode', filters.batchCode.trim());
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return getJson<Product[]>(`/inventory/products${suffix}`);
+  },
+  listExpirationAlerts() {
+    return getJson<ExpirationAlert[]>('/inventory/expiration-alerts');
+  },
+  updateBatchExpiration(id: string, expirationDate: string) {
+    return patchJson<{ lotId: string; expirationDate: string }, { expirationDate: string }>(
+      `/inventory/batches/${id}/expiration-date`,
+      { expirationDate },
+    );
   },
   getProduct(id: string) {
-    return getJson<Product>(`/inventory/products/${id}`);
+    return getJson<ProductDetail>(`/inventory/products/${id}`);
+  },
+  getBatch(id: string) {
+    return getJson<BatchDetail>(`/inventory/batches/${id}`);
+  },
+  listBatchMovements(id: string) {
+    return getJson<BatchInventoryMovement[]>(`/inventory/batches/${id}/movements`);
+  },
+  createPromotion(draft: PromotionDraft) {
+    return postJson<Promotion, PromotionDraft>('/inventory/promotions', draft);
+  },
+  listBatchPromotions(id: string) {
+    return getJson<Promotion[]>(`/inventory/batches/${id}/promotions`);
+  },
+  adjustBatchStock(id: string, draft: BatchStockAdjustmentDraft) {
+    return postJson<BatchStockAdjustmentResult, BatchStockAdjustmentDraft>(
+      `/inventory/batches/${id}/adjustments`,
+      draft,
+    );
   },
   listCategories() {
-    return getJson<CatalogItem[]>('/inventory/categories');
+    return getJson<InventoryCategory[]>('/inventory/categories');
   },
   listBrands() {
     return getJson<CatalogItem[]>('/inventory/brands');
@@ -24,16 +73,43 @@ export const inventoryApi = {
   updateProduct(id: string, draft: ProductDraft) {
     return patchJson<Product, ProductDraft>(`/inventory/products/${id}`, draft);
   },
+  // HU-03: configura o actualiza solo el stock mínimo del producto.
+  updateProductMinimumStock(id: string, minimumStock: number) {
+    return patchJson<{ id: string; minimumStock: number }, { minimumStock: number }>(
+      `/inventory/products/${id}/minimum-stock`,
+      { minimumStock },
+    );
+  },
   createCategory(name: string) {
-    return postJson<CatalogItem, { name: string }>('/inventory/categories', { name });
+    return postJson<InventoryCategory, { name: string }>('/inventory/categories', { name });
   },
   updateCategory(id: string, input: { name: string; description?: string }) {
-    return patchJson<CatalogItem, { name: string; description?: string }>(`/inventory/categories/${id}`, input);
+    return patchJson<InventoryCategory, { name: string; description?: string }>(`/inventory/categories/${id}`, input);
+  },
+  updateCategoryVat(id: string, vatRate: string) {
+    return patchJson<InventoryCategory, { vatRate: string }>(`/inventory/categories/${id}/vat`, { vatRate });
   },
   createBrand(name: string) {
     return postJson<CatalogItem, { name: string }>('/inventory/brands', { name });
   },
   updateBrand(id: string, input: { name: string; description?: string }) {
     return patchJson<CatalogItem, { name: string; description?: string }>(`/inventory/brands/${id}`, input);
+  },
+  registerBatchEntry(draft: BatchEntryDraft) {
+    return postJson<BatchEntryResult, BatchEntryDraft>('/inventory/batches', draft);
+  },
+  createSale(draft: SaleDraft) {
+    return postJson<Sale, SaleDraft>('/inventory/sales', draft);
+  },
+  listSales() {
+    return getJson<Sale[]>('/inventory/sales');
+  },
+  getReturnableItems(saleId: string) {
+    return getJson<{ saleId: string; items: ReturnableSaleItem[] }>(
+      `/inventory/sales/${encodeURIComponent(saleId)}/returnable-items`,
+    );
+  },
+  registerSaleReturn(draft: SaleReturnDraft, requestId: string) {
+    return postJson<SaleReturnResult, SaleReturnDraft>('/inventory/sale-returns', draft, { 'Idempotency-Key': requestId });
   },
 };

@@ -696,6 +696,16 @@ Entonces el sistema no debe enviar ningún enlace.
 Y debe mostrar el mismo mensaje "Si el correo está registrado, recibirá un enlace", sin indicar si la cuenta existe.
 ```
 
+#### Escenario 8: Límite de solicitudes de recuperación
+
+```gherkin
+Dado que el Cajero ya solicitó 3 enlaces de recuperación con el correo "ana@correo.com" en los últimos 15 minutos.
+Cuando solicita un cuarto enlace con ese correo.
+Entonces el sistema no debe generar ni enviar un nuevo enlace.
+Y debe mostrar el mismo mensaje "Si el correo está registrado, recibirá un enlace".
+Y podrá solicitar un nuevo enlace cuando hayan pasado 15 minutos desde la primera solicitud.
+```
+
 ---
 
 ## HU-59 · Cambiar contraseña
@@ -1003,6 +1013,15 @@ Dado que un Gerente inició sesión.
 Cuando intenta dar de baja la cuenta de otro usuario.
 Entonces el sistema debe denegar el acceso.
 Y debe mostrar el mensaje "No tiene permisos para realizar esta acción".
+```
+
+#### Escenario 13: Evitar bajas concurrentes duplicadas
+
+```gherkin
+Dado que una cuenta de usuario puede ser dada de baja.
+Cuando dos solicitudes simultáneas intentan dar de baja la misma cuenta.
+Entonces una solicitud debe completar la baja y la otra debe responder con conflicto «409».
+Y la cuenta debe actualizarse y auditarse una sola vez.
 ```
 
 ---

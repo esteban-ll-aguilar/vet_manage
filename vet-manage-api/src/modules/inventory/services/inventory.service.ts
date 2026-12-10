@@ -5,15 +5,33 @@ import { PrismaService } from '../../../infrastructure/database/prisma/prisma.se
 import { CreateCatalogItemDto } from '../dtos/create-catalog-item.dto.js';
 import { CatalogReferenceDto } from '../dtos/catalog-reference.dto.js';
 import { CreateProductDto } from '../dtos/create-product.dto.js';
+import { RegisterBatchEntryDto } from '../dtos/register-batch-entry.dto.js';
+import { CATEGORY_VAT_RATE_PATTERN } from '../dtos/update-category-vat.dto.js';
+import { validateBatchEntryInput } from './batch-entry-input.service.js';
+import { validateBatchStockAdjustmentInput } from './batch-stock-adjustment-input.service.js';
+import type { ListProductsQueryDto } from '../dtos/list-products-query.dto.js';
+import { findExpirationAlerts, getExpirationAlertCutoff, isExpirationDateExpired } from './expiration-alerts.service.js';
+import { validateMinimumStockInput } from './minimum-stock-input.service.js';
 import { validateProductInput } from './product-input.service.js';
+
+function contieneLiteral(valor: string) {
+  // Escapa los comodines de LIKE para buscar el texto literal en PostgreSQL.
+  return { contains: valor.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const };
+}
+
+function filtroPrecio(valor: string) {
+  const precio = new Prisma.Decimal(valor);
+  return valor.includes('.') ? precio : { gte: precio, lt: precio.plus(1) };
+}
 
 @Injectable()
 export class InventoryService {
   private readonly logger = new Logger(InventoryService.name);
   constructor(private readonly prisma: PrismaService) {}
 
-  listCategories() {
-    return this.prisma.category.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } });
+  async listCategories() {
+    const categories = await this.prisma.category.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } });
+    return categories.map((category) => this.serializeCategoryVat(category));
   }
 
   createCategory(input: CreateCatalogItemDto) {
@@ -22,6 +40,31 @@ export class InventoryService {
 
   updateCategory(id: string, input: CreateCatalogItemDto) {
     return this.updateCatalogItem('category', id, input);
+  }
+
+  async updateCategoryVat(id: string, value: unknown) {
+    if (typeof value !== 'string' || !CATEGORY_VAT_RATE_PATTERN.test(value)) {
+      throw ApiException.badRequest('El IVA debe ser un porcentaje entre 0 y 100 con hasta dos decimales');
+    }
+
+    const vatRate = new Prisma.Decimal(value);
+    if (vatRate.comparedTo(0) < 0 || vatRate.comparedTo(100) > 0) {
+      throw ApiException.badRequest('El IVA debe ser un porcentaje entre 0 y 100 con hasta dos decimales');
+    }
+
+    const category = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.category.updateMany({
+        where: { id, isActive: true },
+        data: { vatRate },
+      });
+      if (updated.count !== 1) throw ApiException.notFound('Categoría no encontrada');
+
+      const updatedCategory = await tx.category.findUnique({ where: { id } });
+      if (!updatedCategory || !updatedCategory.isActive) throw ApiException.notFound('Categoría no encontrada');
+      return updatedCategory;
+    });
+
+    return this.serializeCategoryVat(category);
   }
 
   listBrands() {
@@ -36,33 +79,279 @@ export class InventoryService {
     return this.updateCatalogItem('brand', id, input);
   }
 
-  async listProducts(search?: string) {
-    const normalizedSearch = search?.trim();
-    const products = await this.prisma.product.findMany({
-      where: {
-        isActive: true,
-        ...(normalizedSearch ? {
-          OR: [
-            { code: { contains: normalizedSearch, mode: 'insensitive' } },
-            { name: { contains: normalizedSearch, mode: 'insensitive' } },
-          ],
-        } : {}),
-      },
+  async listProducts({
+    search,
+    name,
+    categoryId,
+    brandId,
+    brandName,
+    batchCode,
+    unitPrice,
+  }: ListProductsQueryDto = {}) {
+    const busquedaNormalizada = search?.trim();
+    const nombreNormalizado = name?.trim();
+    const marcaNormalizada = brandName?.trim();
+    const loteNormalizado = batchCode?.trim();
+    const filtros: Prisma.ProductWhereInput = { isActive: true };
+
+    if (busquedaNormalizada) {
+      const texto = contieneLiteral(busquedaNormalizada);
+      filtros.OR = [
+        { code: texto },
+        { name: texto },
+        { category: { name: texto } },
+        { brand: { name: texto } },
+        { batches: { some: { code: { equals: busquedaNormalizada, mode: 'insensitive' } } } },
+      ];
+      if (/^\d{1,10}(?:\.\d{1,2})?$/.test(busquedaNormalizada)) {
+        filtros.OR.push({ unitPrice: filtroPrecio(busquedaNormalizada) });
+      }
+    }
+    if (nombreNormalizado) {
+      filtros.name = contieneLiteral(nombreNormalizado);
+    }
+    if (categoryId !== undefined) {
+      filtros.categoryId = categoryId;
+    }
+    if (brandId !== undefined) {
+      filtros.brandId = brandId;
+    }
+    if (marcaNormalizada) {
+      filtros.brand = { name: contieneLiteral(marcaNormalizada) };
+    }
+    if (loteNormalizado) {
+      filtros.batches = { some: { code: { equals: loteNormalizado, mode: 'insensitive' } } };
+    }
+    if (unitPrice !== undefined) {
+      filtros.unitPrice = filtroPrecio(unitPrice);
+    }
+
+    const productos = await this.prisma.product.findMany({
+      where: filtros,
       include: { category: true, brand: true },
       orderBy: { createdAt: 'desc' },
     });
+    return productos.map((producto) => this.serializeProduct(producto));
+  }
 
-    return products.map((product) => this.serializeProduct(product));
+  async listExpirationAlerts(referenceDate = new Date()) {
+    const batches = await this.prisma.batch.findMany({
+      where: {
+        availableQuantity: { gt: 0 },
+        expirationDate: { lte: getExpirationAlertCutoff(referenceDate) },
+      },
+      include: { product: { select: { name: true } } },
+      orderBy: [{ expirationDate: 'asc' }, { code: 'asc' }],
+    });
+
+    return findExpirationAlerts(batches.map((batch) => ({
+      lotId: batch.id,
+      productName: batch.product.name,
+      lotCode: batch.code,
+      expirationDate: batch.expirationDate,
+      availableQuantity: batch.availableQuantity,
+    })), referenceDate);
+  }
+
+  async getBatch(id: string) {
+    try {
+      const batch = await this.prisma.batch.findUnique({
+        where: { id },
+        include: { product: { select: { id: true, code: true, name: true, stock: true } } },
+      });
+      if (!batch) throw ApiException.notFound('Lote no encontrado');
+
+      return {
+        id: batch.id,
+        productId: batch.productId,
+        code: batch.code,
+        expirationDate: batch.expirationDate.toISOString().slice(0, 10),
+        initialQuantity: batch.initialQuantity,
+        availableQuantity: batch.availableQuantity,
+        product: batch.product,
+      };
+    } catch (error) {
+      if (this.isNotFoundError(error)) throw ApiException.notFound('Lote no encontrado');
+      throw error;
+    }
+  }
+
+  // HU-11: fija el nuevo saldo del lote y refleja la diferencia en el total del producto.
+  // El movimiento y ambas existencias se guardan juntos para no dejar saldos parciales.
+  async adjustBatchStock(id: string, input: unknown, userId: string) {
+    const validation = validateBatchStockAdjustmentInput(input);
+    if (!validation.valid) {
+      const messages = Object.values(validation.errors);
+      throw ApiException.badRequest(
+        messages.length === 1 ? messages[0] : 'Revisa los datos del ajuste de existencias',
+        messages,
+      );
+    }
+
+    const { newQuantity, reason } = validation.value;
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const batch = await tx.batch.findUnique({
+          where: { id },
+          select: { id: true, productId: true, availableQuantity: true },
+        });
+        if (!batch) throw ApiException.notFound('Lote no encontrado');
+
+        const product = await tx.product.findUnique({
+          where: { id: batch.productId },
+          select: { id: true, stock: true },
+        });
+        if (!product) throw ApiException.notFound('Producto del lote no encontrado');
+
+        const stockBefore = batch.availableQuantity;
+        const difference = newQuantity - stockBefore;
+        const updatedBatch = await tx.batch.updateMany({
+          where: { id, availableQuantity: stockBefore },
+          data: { availableQuantity: newQuantity },
+        });
+        if (updatedBatch.count !== 1) {
+          throw ApiException.conflict('El saldo del lote cambió mientras se procesaba el ajuste. Actualiza e inténtalo de nuevo.');
+        }
+
+        if (difference < 0) {
+          const updatedProduct = await tx.product.updateMany({
+            where: { id: product.id, stock: { gte: -difference } },
+            data: { stock: { decrement: -difference } },
+          });
+          if (updatedProduct.count !== 1) {
+            throw ApiException.badRequest('El stock total del producto no permite aplicar esta disminución');
+          }
+        } else if (difference > 0) {
+          const updatedProduct = await tx.product.updateMany({
+            where: { id: product.id },
+            data: { stock: { increment: difference } },
+          });
+          if (updatedProduct.count !== 1) throw ApiException.notFound('Producto del lote no encontrado');
+        }
+
+        const movement = await tx.inventoryMovement.create({
+          data: {
+            batchId: id,
+            type: 'AJUSTE',
+            quantity: difference,
+            stockBefore,
+            stockAfter: newQuantity,
+            reason,
+            userId,
+          },
+        });
+        const updatedProduct = await tx.product.findUnique({ where: { id: product.id }, select: { stock: true } });
+
+        return {
+          id: movement.id,
+          batchId: movement.batchId,
+          type: movement.type,
+          quantity: movement.quantity,
+          stockBefore: movement.stockBefore,
+          stockAfter: movement.stockAfter,
+          reason: movement.reason,
+          occurredAt: movement.occurredAt.toISOString(),
+          userId: movement.userId,
+          productStock: updatedProduct?.stock ?? product.stock + difference,
+        };
+      });
+    } catch (error) {
+      if (error instanceof ApiException) throw error;
+      if (this.isNotFoundError(error)) throw ApiException.notFound('Lote no encontrado');
+      throw error;
+    }
+  }
+
+  async listBatchMovements(id: string) {
+    try {
+      const batch = await this.prisma.batch.findUnique({ where: { id }, select: { id: true } });
+      if (!batch) throw ApiException.notFound('Lote no encontrado');
+
+      const movements = await this.prisma.inventoryMovement.findMany({
+        where: { batchId: id },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+      });
+      const userIds = [...new Set(movements.map(({ userId }) => userId))];
+      const users = userIds.length === 0 ? [] : await this.prisma.user.findMany({
+        where: { id: { in: userIds } },
+        select: { id: true, person: { select: { firstName: true, lastName: true, email: true } } },
+      });
+      const usersById = new Map(users.map((user) => [user.id, user]));
+
+      return movements.map((movement) => {
+        const person = usersById.get(movement.userId)?.person;
+        const fullName = person ? `${person.firstName} ${person.lastName}`.trim() : '';
+        return {
+          id: movement.id,
+          batchId: movement.batchId,
+          type: movement.type,
+          quantity: movement.quantity,
+          stockBefore: movement.stockBefore,
+          stockAfter: movement.stockAfter,
+          reason: movement.reason,
+          occurredAt: movement.occurredAt.toISOString(),
+          userId: movement.userId,
+          userName: fullName || person?.email || 'Usuario no disponible',
+        };
+      });
+    } catch (error) {
+      if (error instanceof ApiException) throw error;
+      if (this.isNotFoundError(error)) throw ApiException.notFound('Lote no encontrado');
+      throw error;
+    }
+  }
+
+  async updateBatchExpiration(id: string, value: unknown) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      throw ApiException.badRequest('La fecha de caducidad no es válida');
+    }
+
+    const [year, month, day] = value.split('-').map(Number);
+    const expirationDate = new Date(Date.UTC(year, month - 1, day));
+    if (expirationDate.toISOString().slice(0, 10) !== value) {
+      throw ApiException.badRequest('La fecha de caducidad no es válida');
+    }
+
+    try {
+      const batch = await this.prisma.batch.update({
+        where: { id },
+        data: { expirationDate },
+        select: { id: true, expirationDate: true },
+      });
+
+      return { lotId: batch.id, expirationDate: batch.expirationDate.toISOString().slice(0, 10) };
+    } catch (error) {
+      if (this.isNotFoundError(error)) throw ApiException.notFound('Lote no encontrado');
+      throw error;
+    }
   }
 
   async getProduct(id: string) {
     try {
-      const product = await this.prisma.product.findFirst({
-        where: { id, isActive: true },
-        include: { category: true, brand: true },
-      });
+      const referenceDate = new Date();
+      const product = await this.prisma.$transaction(
+        (tx) => tx.product.findFirst({
+          where: { id, isActive: true },
+          include: {
+            category: true,
+            brand: true,
+            batches: {
+              select: { id: true, code: true, expirationDate: true, availableQuantity: true },
+              orderBy: [{ expirationDate: 'asc' }, { code: 'asc' }],
+            },
+          },
+        }),
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
       if (!product) throw ApiException.notFound('Producto no encontrado');
-      return this.serializeProduct(product);
+      return this.serializeProduct({
+        ...product,
+        batches: product.batches.map((batch) => ({
+          ...batch,
+          expirationDate: batch.expirationDate.toISOString().slice(0, 10),
+          expirationStatus: isExpirationDateExpired(batch.expirationDate, referenceDate) ? 'EXPIRED' as const : 'NOT_EXPIRED' as const,
+        })),
+      });
     } catch (error) {
       if (this.isNotFoundError(error)) throw ApiException.notFound('Producto no encontrado');
       throw error;
@@ -152,6 +441,69 @@ export class InventoryService {
       this.logger.error('No se pudo actualizar el producto', error);
       throw error;
     }
+  }
+
+  // HU-03: configura o actualiza solo el stock mínimo del producto.
+  async updateProductMinimumStock(id: string, value: unknown) {
+    const validation = validateMinimumStockInput(value);
+    if (!validation.valid) {
+      throw ApiException.badRequest(validation.error);
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const product = await tx.product.findFirst({
+          where: { id, isActive: true },
+          select: { id: true, minimumStock: true },
+        });
+        if (!product) throw ApiException.notFound('Producto no encontrado');
+
+        const updated = await tx.product.update({
+          where: { id },
+          data: { minimumStock: validation.value },
+          select: { id: true, minimumStock: true },
+        });
+
+        return { ...updated, isFirstConfiguration: product.minimumStock === null };
+      });
+    } catch (error) {
+      if (error instanceof ApiException) throw error;
+      if (this.isNotFoundError(error)) throw ApiException.notFound('Producto no encontrado');
+      throw error;
+    }
+  }
+
+  // HU-02: registra el lote y suma su cantidad al stock en una sola transacción.
+  // Si algo falla, no se crea el lote ni cambian las existencias.
+  async registerBatchEntry(input: RegisterBatchEntryDto) {
+    const validation = validateBatchEntryInput(input);
+    if (!validation.valid) {
+      const messages = Object.values(validation.errors);
+      throw ApiException.badRequest(
+        messages.length === 1 ? messages[0] : 'Revisa los datos de la entrada de lote',
+        messages,
+      );
+    }
+
+    const { productId, code, expirationDate, initialQuantity } = validation.value;
+    return this.prisma.$transaction(async (tx) => {
+      const product = await tx.product.findFirst({ where: { id: productId, isActive: true }, select: { id: true } });
+      if (!product) throw ApiException.notFound('El producto seleccionado no existe');
+
+      const batch = await tx.batch.create({
+        data: { productId, code, expirationDate, initialQuantity, availableQuantity: initialQuantity },
+      });
+      const updated = await tx.product.update({
+        where: { id: productId },
+        data: { stock: { increment: initialQuantity } },
+        select: { id: true, code: true, name: true, stock: true },
+      });
+
+      return {
+        batch: { ...batch, expirationDate: batch.expirationDate.toISOString().slice(0, 10) },
+        product: updated,
+      };
+    });
   }
 
   private async createCatalogItem(type: 'category' | 'brand', input: CreateCatalogItemDto) {
@@ -265,19 +617,17 @@ export class InventoryService {
       || errorText.includes('invalid value for argument');
   }
 
-  private serializeProduct(product: {
-    id: string;
-    code: string;
-    name: string;
-    description: string | null;
-    unitPrice: Prisma.Decimal;
-    category: { id: string; name: string };
-    brand: { id: string; name: string };
-    createdAt: Date;
-  }) {
+  private serializeProduct<T extends { unitPrice: Prisma.Decimal }>(product: T): Omit<T, 'unitPrice'> & { unitPrice: string } {
     return {
       ...product,
       unitPrice: product.unitPrice.toString(),
+    };
+  }
+
+  private serializeCategoryVat<T extends { vatRate: Prisma.Decimal | null }>(category: T): Omit<T, 'vatRate'> & { vatRate: string | null } {
+    return {
+      ...category,
+      vatRate: category.vatRate?.toString() ?? null,
     };
   }
 }

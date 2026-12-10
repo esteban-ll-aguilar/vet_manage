@@ -1,37 +1,25 @@
 import { useState } from 'react';
+import { useAuth } from '../../auth/auth-context';
 import { BreedsPage } from '../../pets/pages/breeds-page';
 import { SpeciesPage } from '../../pets/pages/species-page';
-
-type CatalogTab = 'species' | 'breeds' | 'procedures';
-
-const tabs: { id: CatalogTab; label: string }[] = [
-  { id: 'species', label: 'Especies' },
-  { id: 'breeds', label: 'Razas' },
-  { id: 'procedures', label: 'Tipos de procedimiento' },
-];
-
-function ComingSoonCatalog({ title, description }: { title: string; description: string }) {
-  return (
-    <div className="catalog-card">
-      <div className="empty-state">
-        <strong>{title}</strong>
-        <span>{description}</span>
-        <span>Este catálogo estará disponible próximamente.</span>
-      </div>
-    </div>
-  );
-}
+import { CATALOG_TABS, type CatalogTab } from '../catalog-tabs';
+import { ProcedureTypesPage } from '../procedure-types-page';
+import { ProceduresPage } from '../procedures-page';
 
 export function CatalogsPage() {
-  const [activeTab, setActiveTab] = useState<CatalogTab>('species');
+  const { hasPermission } = useAuth();
+  const tabs = CATALOG_TABS.filter((tab) => hasPermission(tab.permission));
+  const [selectedTab, setSelectedTab] = useState<CatalogTab | null>(null);
+  // Abre la primera pestaña permitida; la ruta ya garantiza que haya al menos una.
+  const activeTab = tabs.some((tab) => tab.id === selectedTab) ? selectedTab : tabs[0]?.id;
 
   return (
-    <section className="inventory-page">
+    <section className="catalogs-page">
       <div className="page-heading">
         <div>
           <span className="eyebrow">Configuración</span>
           <h2>Catálogos</h2>
-          <p>Administra las especies, razas y tipos de procedimiento clínico de la clínica.</p>
+          <p>Administra las especies, razas, tipos y procedimientos clínicos de la clínica.</p>
         </div>
       </div>
 
@@ -45,7 +33,7 @@ export function CatalogsPage() {
             aria-selected={activeTab === tab.id}
             aria-controls={`catalog-panel-${tab.id}`}
             className={activeTab === tab.id ? 'catalogs-tab catalogs-tab--active' : 'catalogs-tab'}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => setSelectedTab(tab.id)}
           >
             {tab.label}
           </button>
@@ -59,12 +47,8 @@ export function CatalogsPage() {
       >
         {activeTab === 'species' && <SpeciesPage />}
         {activeTab === 'breeds' && <BreedsPage />}
-        {activeTab === 'procedures' && (
-          <ComingSoonCatalog
-            title="Tipos de procedimiento clínico"
-            description="Aquí se clasificarán los procedimientos que se realizan durante la atención veterinaria."
-          />
-        )}
+        {activeTab === 'procedure-types' && <ProcedureTypesPage />}
+        {activeTab === 'procedures' && <ProceduresPage />}
       </div>
     </section>
   );

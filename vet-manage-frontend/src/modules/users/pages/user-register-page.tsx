@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
-  CalendarIcon, CheckIcon, IdCardIcon, InfoIcon, MailIcon, PackageIcon, PawIcon, PhoneIcon, ShieldIcon, UserIcon, UsersIcon, WalletIcon,
+  CalendarIcon, CheckIcon, IdCardIcon, InfoIcon, MailIcon, PackageIcon, PawIcon, ShieldIcon, UserIcon, UsersIcon, WalletIcon,
 } from '../../../common/components/icons';
 import { useToast } from '../../../common/components/toast-context';
-import { describeApiError, MISSING_FIELDS, registrationOutcome, validateRegistration } from '../form-rules';
+import { UserField as Field } from '../components/user-field';
+import { UserPhoneField } from '../components/user-phone-field';
+import {
+  describeApiError, composePhone, DEFAULT_PHONE_CODE, MISSING_FIELDS, registrationOutcome, validateRegistration,
+} from '../form-rules';
 import type { FieldErrors, FieldName, Form } from '../form-rules';
 import { usersApi } from '../services/users-api';
 import type { AssignableRole } from '../types';
@@ -21,7 +25,7 @@ const ROLE_ICONS: Record<string, typeof ShieldIcon> = {
   warehouse_keeper: PackageIcon,
 };
 
-const emptyForm: Form = { identification: '', firstName: '', lastName: '', email: '', phone: '', roles: [] };
+const emptyForm: Form = { identification: '', firstName: '', lastName: '', email: '', phoneCode: DEFAULT_PHONE_CODE, phone: '', roles: [] };
 
 export function UserRegisterPage() {
   const [form, setForm] = useState<Form>(emptyForm);
@@ -40,9 +44,11 @@ export function UserRegisterPage() {
     return () => { active = false; };
   }, []);
 
-  function update(field: Exclude<FieldName, 'roles'>, value: string) {
+  function update(field: Exclude<keyof Form, 'roles'>, value: string) {
+    // El código de país y el número comparten el error del teléfono.
+    const errorField: FieldName = field === 'phoneCode' ? 'phone' : field;
     setForm((current) => ({ ...current, [field]: value }));
-    setErrors((current) => ({ ...current, [field]: undefined }));
+    setErrors((current) => ({ ...current, [errorField]: undefined }));
   }
 
   function toggleRole(name: string) {
@@ -72,7 +78,7 @@ export function UserRegisterPage() {
         firstName: form.firstName.trim(),
         lastName: form.lastName.trim(),
         email: form.email.trim(),
-        phone: form.phone.trim() || undefined,
+        phone: composePhone(form.phoneCode, form.phone),
         roles: form.roles,
       });
       const outcome = registrationOutcome(user);
@@ -112,10 +118,8 @@ export function UserRegisterPage() {
                 <input value={form.identification} inputMode="numeric" maxLength={10} placeholder="10 dígitos" autoComplete="off"
                   aria-invalid={Boolean(errors.identification)} onChange={(event) => update('identification', event.target.value.replace(/\D/g, ''))} />
               </Field>
-              <Field label="Teléfono" hint="Opcional" error={errors.phone} icon={<PhoneIcon size={16} />}>
-                <input type="tel" value={form.phone} maxLength={16} placeholder="0991234567" autoComplete="off"
-                  aria-invalid={Boolean(errors.phone)} onChange={(event) => update('phone', event.target.value.replace(/\D/g, ''))} />
-              </Field>
+              <UserPhoneField code={form.phoneCode} number={form.phone} required error={errors.phone}
+                onCodeChange={(value) => update('phoneCode', value)} onNumberChange={(value) => update('phone', value)} />
               <Field label="Nombres" required error={errors.firstName} icon={<UserIcon size={16} />}>
                 <input value={form.firstName} maxLength={100} placeholder="Nombres completos" aria-invalid={Boolean(errors.firstName)}
                   onChange={(event) => update('firstName', event.target.value)} />
@@ -172,18 +176,5 @@ export function UserRegisterPage() {
         </div>
       </form>
     </section>
-  );
-}
-
-function Field({ label, required, hint, error, icon, className = '', children }: {
-  label: string; required?: boolean; hint?: string; error?: string; icon: ReactNode; className?: string; children: ReactNode;
-}) {
-  return (
-    <label className={`field ${className}`}>
-      <span>{label}{required && <b> *</b>}</span>
-      <span className="input-icon">{icon}{children}</span>
-      {hint && !error && <small>{hint}</small>}
-      {error && <small className="field-error">{error}</small>}
-    </label>
   );
 }
